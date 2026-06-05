@@ -2,17 +2,11 @@ import { Injectable } from '@nestjs/common';
 import fs from 'fs';
 import path from 'path';
 import crypto, {
-  KeyLike,
-  KeyObject,
   randomUUID,
   SignPrivateKeyInput,
   X509Certificate,
 } from 'crypto';
-import {
-  ExclusiveCanonicalization,
-  SignatureAlgorithm,
-  SignedXml,
-} from 'xml-crypto';
+import { SignatureAlgorithm, SignedXml } from 'xml-crypto';
 import { Document, DOMParser, XMLSerializer, Element } from '@xmldom/xmldom';
 import { createSignedProperties } from './xades';
 import {
@@ -259,17 +253,18 @@ export class AppService {
       canonicalize(signedPropertiesElem),
     );
     const signedInfoStr = `
-      <ds:SignedInfo xmlns:ds="${DS_NS}" Id="${signedPropertiesId}">
+      <ds:SignedInfo xmlns:ds="${DS_NS}">
         <ds:CanonicalizationMethod Algorithm="${C14N_EXC}"></ds:CanonicalizationMethod>
         <ds:SignatureMethod Algorithm="${signatureMethod}"></ds:SignatureMethod>
         <ds:Reference URI="">
           <ds:Transforms>
             <ds:Transform Algorithm="${ENVELOPED_SIGNATURE}"></ds:Transform>
+            <ds:Transform Algorithm="${C14N_EXC}"></ds:Transform>
           </ds:Transforms>
           <ds:DigestMethod Algorithm="${DIGEST_SHA256}"></ds:DigestMethod>
           <ds:DigestValue>${rootDigest}</ds:DigestValue>
         </ds:Reference>
-        <ds:Reference URI="#${signedPropertiesId}">
+        <ds:Reference Type="http://uri.etsi.org/01903#SignedProperties" URI="#${signedPropertiesId}">
           <ds:Transforms>
             <ds:Transform Algorithm="${C14N_EXC}"></ds:Transform>
           </ds:Transforms>
@@ -292,16 +287,22 @@ export class AppService {
     }
 
     const signer = new algorithm();
-
-    console.log(signer.getSignature(toXmlString(signedInfo), privateKey));
+    const signatureValue = signer.getSignature(
+      canonicalize(signedInfo.documentElement as Element),
+      privateKey,
+    );
 
     const keyInfo = SignedXml.getKeyInfoContent({ publicCert, prefix: 'ds' });
 
-    console.log('___KEYINFO___');
-    console.log(keyInfo);
-
+    // Build complete Signature element with all components
     const signatureStr = `
       <ds:Signature xmlns:ds="${DS_NS}" Id="${signatureId}">
+        ${toXmlString(signedInfo.documentElement as Element)}
+        <ds:SignatureValue>${signatureValue}</ds:SignatureValue>
+        <ds:KeyInfo>
+          ${keyInfo}
+        </ds:KeyInfo>
+        ${qualifiedPropertiesStr}
       </ds:Signature>
     `;
 

@@ -38,8 +38,8 @@ export function createSignedProperties(
               <ds:DigestValue>${certificateDigestBase64(certificate)}</ds:DigestValue>
             </xades:CertDigest>
             <xades:IssuerSerial>
-              <xades:X509IssuerName>${normalizeIssuerDn(certificate.issuer)}</xades:X509IssuerName>
-              <xades:X509SerialNumber>${serialNumberDecimal(certificate.serialNumber)}</xades:X509SerialNumber>
+              <ds:X509IssuerName>${normalizeIssuerDn(certificate.issuer)}</ds:X509IssuerName>
+              <ds:X509SerialNumber>${serialNumberDecimal(certificate.serialNumber)}</ds:X509SerialNumber>
             </xades:IssuerSerial>
           </xades:Cert>
         </xades:SigningCertificate>
