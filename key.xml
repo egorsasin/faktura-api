@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<InitSessionSignedRequest xmlns="http://ksef.mf.gov.pl/schema/gtw/svc/types/2021/10/01/0001">
+  <ContextIdentifier>
+    <Type>nip</Type>
+    <Identifier>5833552861</Identifier>
+  </ContextIdentifier>
+  <Challenge>20260516-CR-364DEFD000-C40EE32D64-36</Challenge>
+</InitSessionSignedRequest>
