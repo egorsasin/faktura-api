@@ -1,14 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import fs from 'fs';
 import path from 'path';
-import crypto, {
-  randomUUID,
-  SignPrivateKeyInput,
-  X509Certificate,
-} from 'crypto';
-import { SignatureAlgorithm, SignedXml } from 'xml-crypto';
-import { Document, DOMParser, XMLSerializer, Element } from '@xmldom/xmldom';
-import { createSignedProperties } from './xades';
+import crypto, { createPrivateKey, randomUUID, X509Certificate } from 'crypto';
+
+import { DOMParser } from '@xmldom/xmldom';
+import { createSignedProperties, getKeyInfoContent } from './xades';
 import {
   C14N_EXC,
   DIGEST_SHA256,
@@ -16,7 +12,9 @@ import {
   ENVELOPED_SIGNATURE,
   XADES_NS,
 } from './constants';
-import { canonicalize } from './xades-builder';
+import { digestNode } from './xades-builder';
+
+const AUTH_NAMESPACE = 'http://ksef.mf.gov.pl/auth/token/2.0';
 
 export enum ContextIdentifierType {
   NIP = 'Nip',
@@ -32,10 +30,6 @@ export interface ContextIdentifier {
 
 function buildContextIdentifier({ type, value }: ContextIdentifier): string {
   return `<${type}>${value}</${type}>`;
-}
-
-function toXmlString(item: Document | Element): string {
-  return new XMLSerializer().serializeToString(item);
 }
 
 export async function typedFetch<T>(
@@ -60,13 +54,13 @@ export function readCertificateAsPem(filePath: string): string {
     throw new Error(`Certificate not found at ${resolvedPath}`);
   }
 
-  const raw = fs.readFileSync(resolvedPath);
+  const raw: Buffer = fs.readFileSync(resolvedPath);
 
   if (raw.includes(Buffer.from('BEGIN CERTIFICATE', 'ascii'))) {
     return raw.toString('utf8');
   }
 
-  const cert = new crypto.X509Certificate(raw);
+  const cert: X509Certificate = new X509Certificate(raw);
 
   return cert.toString();
 }
@@ -83,72 +77,36 @@ export function readPrivateKey(filePath: string, passphrase?: string) {
     });
   }
 
-  // const types: Array<'pkcs8' | 'pkcs1' | 'sec1'> = ['pkcs8', 'pkcs1', 'sec1'];
+  const types: Array<'pkcs8' | 'pkcs1' | 'sec1'> = ['pkcs8', 'pkcs1', 'sec1'];
 
-  // let lastError: unknown = null;
+  let lastError: unknown = null;
 
-  // for (const type of types) {
-  //   try {
-  //     return crypto.createPrivateKey({
-  //       key,
-  //       format: 'der',
-  //       type,
-  //       passphrase: password,
-  //     });
-  //   } catch (err) {
-  //     lastError = err;
-  //   }
-  // }
-  // throw new Error(
-  //   'Unable to load private key (unsupported format or wrong password).',
-  //   {
-  //     cause: lastError as Error,
-  //   },
-  // );
-}
-
-function sha256Base64(xml) {
-  const shasum = crypto.createHash('sha256');
-  shasum.update(xml, 'utf8');
-
-  return shasum.digest('base64');
-}
-
-function signatureAlgorithmForCertificate(
-  certificate: X509Certificate,
-): string {
-  const publicKeyType = certificate.publicKey.asymmetricKeyType;
-
-  if (publicKeyType && ['rsa', 'ec'].includes(publicKeyType)) {
-    const publicType = publicKeyType === 'ec' ? 'ecdsa' : publicKeyType;
-
-    return `http://www.w3.org/2001/04/xmldsig-more#${publicType}-sha256`;
+  for (const type of types) {
+    try {
+      return createPrivateKey({
+        key,
+        format: 'der',
+        type,
+        passphrase,
+      });
+    } catch (err) {
+      lastError = err;
+    }
   }
-
   throw new Error(
-    `Unsupported key type for XAdES: ${publicKeyType ?? 'unknown'}`,
+    'Unable to load private key (unsupported format or wrong password).',
+    {
+      cause: lastError as Error,
+    },
   );
 }
 
-class EcdsaSha256 implements SignatureAlgorithm {
-  public static uri = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
+function sha256Base64(xml: string): string {
+  const shasum = crypto.createHash('sha256');
 
-  public getAlgorithmName(): string {
-    return EcdsaSha256.uri;
-  }
+  shasum.update(xml, 'utf8');
 
-  public getSignature(signedInfo: string, key: string): string {
-    const signer = crypto.createSign('SHA256');
-    const signingKey: SignPrivateKeyInput = { key, dsaEncoding: 'ieee-p1363' };
-
-    signer.update(signedInfo);
-
-    return signer.sign(signingKey).toString('base64');
-  }
-
-  public verifySignature(): boolean {
-    return true;
-  }
+  return shasum.digest('base64');
 }
 
 @Injectable()
@@ -161,7 +119,14 @@ export class AppService {
       method: 'POST',
     });
 
-    return Promise.resolve(this.getData(challenge));
+    const signedXml = this.getData(challenge);
+    const authUrl = `${this.baseUrl}/auth/xades-signature?verifyCertificateChain=false`;
+
+    return fetch(authUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/xml' },
+      body: signedXml,
+    }).then((response) => response.text());
   }
 
   private getData(challenge: string) {
@@ -172,11 +137,10 @@ export class AppService {
       throw new Error('Private key is required to compute signature');
     }
 
-    const signatureMethod = 'http://www.w3.org/2000/09/xmldsig#rsa-sha256';
+    const signatureMethod =
+      'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
 
     const certificate: X509Certificate = new X509Certificate(publicCert);
-    const signatureAlgorithm: string =
-      signatureAlgorithmForCertificate(certificate);
 
     // TODO: Remove hardcoded values with configurable ones
     const signedPropertiesId = 'SignedProperties';
@@ -185,136 +149,93 @@ export class AppService {
       value: process.env.KSEF_NIP || '',
     };
 
-    const signedXml: SignedXml = new SignedXml({
-      privateKey,
-      publicCert,
-      signatureAlgorithm,
-      canonicalizationAlgorithm: 'http://www.w3.org/2001/10/xml-exc-c14n#',
-    });
+    const root = `
+    <AuthTokenRequest xmlns="${AUTH_NAMESPACE}" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+      <Challenge>${challenge}</Challenge>
+      <ContextIdentifier>${buildContextIdentifier(contextIdentifier)}</ContextIdentifier>
+      <SubjectIdentifierType>certificateSubject</SubjectIdentifierType>
+    </AuthTokenRequest>
+    `.trim();
 
-    signedXml.SignatureAlgorithms[EcdsaSha256.uri] = EcdsaSha256;
+    const rootDigest: string = sha256Base64(root);
 
-    // signedXml.addReference({
-    //   xpath: "/*[local-name()='AuthTokenRequest']",
-    //   transforms: [
-    //     'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
-    //     'http://www.w3.org/2001/10/xml-exc-c14n#',
-    //   ],
-    //   digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
-    //   isEmptyUri: true,
-    // });
+    // -- Signed properties -- //
+    const signatureId = `Signature-${randomUUID()}`;
+    const signedPropertiesXml = createSignedProperties(
+      certificate,
+      signedPropertiesId,
+    );
 
-    // signedXml.addReference({
-    //   xpath: `//*[local-name(.)='SignedProperties' and @Id='${signedPropertiesId}']`,
-    //   transforms: ['http://www.w3.org/2001/10/xml-exc-c14n#'],
-    //   digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
-    // });
+    const signedPropertiesContextWrapper = `
+    <ds:Signature xmlns:ds="${DS_NS}">
+      <ds:Object>
+      <xades:QualifyingProperties xmlns:xades="${XADES_NS}" Target="#${signatureId}">
+        ${signedPropertiesXml}
+      </xades:QualifyingProperties>
+      </ds:Object>
+    </ds:Signature>
+    `.trim();
 
-    const xmlString = `
-      <?xml version="1.0" encoding="UTF-8"?>
-      <AuthTokenRequest xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns="http://ksef.mf.gov.pl/auth/token/2.0">
-          <Challenge>${challenge}</Challenge>
-          <ContextIdentifier>
-              ${buildContextIdentifier(contextIdentifier)}
-          </ContextIdentifier>
-          <SubjectIdentifierType>certificateSubject</SubjectIdentifierType>
-      </AuthTokenRequest>
-      `.trim();
-
-    const doc: Document = new DOMParser().parseFromString(
-      xmlString,
+    const signedPropertiesContextDoc = new DOMParser().parseFromString(
+      signedPropertiesContextWrapper,
       'application/xml',
     );
+    const signedPropertiesElement =
+      signedPropertiesContextDoc.getElementsByTagNameNS(
+        XADES_NS,
+        'SignedProperties',
+      )[0];
 
-    const signatureId = `Signature-${randomUUID()}`;
-    const signedProperties: Document = new DOMParser().parseFromString(
-      createSignedProperties(certificate, signedPropertiesId),
-      'text/xml',
-    );
-    const signedPropertiesElem: Element | null =
-      signedProperties.documentElement;
+    const signedPropertiesDigest = digestNode(signedPropertiesElement);
 
-    if (!signedPropertiesElem) {
-      throw new Error(
-        'SignedProperties element not found for digest computation',
-      );
-    }
+    const qualifiedPropertiesStr = `
+    <ds:Object xmlns:ds="${DS_NS}">
+      <xades:QualifyingProperties xmlns:xades="${XADES_NS}" Target="#${signatureId}">
+        ${signedPropertiesXml}
+      </xades:QualifyingProperties>
+    </ds:Object>
+    `.trim();
 
-    const qualifiedPropertiesStr: string = `   
-      <ds:Object xmlns:ds="${DS_NS}">
-        <xades:QualifyingProperties xmlns:xades="${XADES_NS}" Target="#${signatureId}">
-          ${toXmlString(signedPropertiesElem)}
-        </xades:QualifyingProperties>
-      </ds:Object>
-    `;
+    const signedInfoXml = `
+    <ds:SignedInfo xmlns:ds="${DS_NS}">
+      <ds:CanonicalizationMethod Algorithm="${C14N_EXC}"></ds:CanonicalizationMethod>
+      <ds:SignatureMethod Algorithm="${signatureMethod}"></ds:SignatureMethod>
+      <ds:Reference URI="">
+        <ds:Transforms>
+          <ds:Transform Algorithm="${ENVELOPED_SIGNATURE}"></ds:Transform>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="${DIGEST_SHA256}"></ds:DigestMethod>
+        <ds:DigestValue>${rootDigest}</ds:DigestValue>
+      </ds:Reference>
+      <ds:Reference Type="http://uri.etsi.org/01903#SignedProperties" URI="#${signedPropertiesId}">
+        <ds:Transforms>
+          <ds:Transform Algorithm="${C14N_EXC}"></ds:Transform>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="${DIGEST_SHA256}"></ds:DigestMethod>
+        <ds:DigestValue>${signedPropertiesDigest}</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    `.trim();
 
-    const rootDigest: string = sha256Base64(toXmlString(doc));
-    const signedPropertiesDigest = sha256Base64(
-      canonicalize(signedPropertiesElem),
-    );
-    const signedInfoStr = `
-      <ds:SignedInfo xmlns:ds="${DS_NS}">
-        <ds:CanonicalizationMethod Algorithm="${C14N_EXC}"></ds:CanonicalizationMethod>
-        <ds:SignatureMethod Algorithm="${signatureMethod}"></ds:SignatureMethod>
-        <ds:Reference URI="">
-          <ds:Transforms>
-            <ds:Transform Algorithm="${ENVELOPED_SIGNATURE}"></ds:Transform>
-            <ds:Transform Algorithm="${C14N_EXC}"></ds:Transform>
-          </ds:Transforms>
-          <ds:DigestMethod Algorithm="${DIGEST_SHA256}"></ds:DigestMethod>
-          <ds:DigestValue>${rootDigest}</ds:DigestValue>
-        </ds:Reference>
-        <ds:Reference Type="http://uri.etsi.org/01903#SignedProperties" URI="#${signedPropertiesId}">
-          <ds:Transforms>
-            <ds:Transform Algorithm="${C14N_EXC}"></ds:Transform>
-          </ds:Transforms>
-          <ds:DigestMethod Algorithm="${DIGEST_SHA256}"></ds:DigestMethod>
-          <ds:DigestValue>${signedPropertiesDigest}</ds:DigestValue>
-        </ds:Reference>
-      </ds:SignedInfo>
-    `;
-    const signedInfo = new DOMParser().parseFromString(
-      signedInfoStr,
-      'text/xml',
-    );
+    const signatureValue = crypto
+      .sign('sha256', Buffer.from(signedInfoXml, 'utf8'), {
+        key: privateKey,
+        dsaEncoding: 'ieee-p1363',
+      })
+      .toString('base64');
 
-    const algorithm = signedXml.SignatureAlgorithms[signatureAlgorithm];
-
-    if (!algorithm) {
-      throw new Error(
-        `Signature algorithm '${signatureAlgorithm}' is not supported`,
-      );
-    }
-
-    const signer = new algorithm();
-    const signatureValue = signer.getSignature(
-      canonicalize(signedInfo.documentElement as Element),
-      privateKey,
-    );
-
-    const keyInfo = SignedXml.getKeyInfoContent({ publicCert, prefix: 'ds' });
+    const keyInfo = `<ds:KeyInfo>${getKeyInfoContent(publicCert, 'ds')}</ds:KeyInfo>`;
 
     // Build complete Signature element with all components
     const signatureStr = `
-      <ds:Signature xmlns:ds="${DS_NS}" Id="${signatureId}">
-        ${toXmlString(signedInfo.documentElement as Element)}
-        <ds:SignatureValue>${signatureValue}</ds:SignatureValue>
-        <ds:KeyInfo>
-          ${keyInfo}
-        </ds:KeyInfo>
-        ${qualifiedPropertiesStr}
-      </ds:Signature>
-    `;
+    <ds:Signature xmlns:ds="${DS_NS}" Id="${signatureId}">
+      ${signedInfoXml}
+      <ds:SignatureValue>${signatureValue}</ds:SignatureValue>
+      ${keyInfo}
+      ${qualifiedPropertiesStr}
+    </ds:Signature>
+    `.trim();
 
-    const signatureDoc = new DOMParser().parseFromString(
-      signatureStr,
-      'text/xml',
-    );
-
-    if (signatureDoc.documentElement) {
-      doc.documentElement?.appendChild(signatureDoc.documentElement);
-    }
-
-    return toXmlString(doc);
+    return `<?xml version="1.0" encoding="utf-8"?>${root.replace('</AuthTokenRequest>', `${signatureStr}</AuthTokenRequest>`)}`;
   }
 }
