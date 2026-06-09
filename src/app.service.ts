@@ -23,6 +23,17 @@ export enum ContextIdentifierType {
   PEPPOL_ID = 'PeppolId',
 }
 
+enum KeyFormat {
+  PEM = 'pem',
+  DER = 'der',
+}
+
+enum KeyType {
+  PKCS1 = 'pkcs1',
+  PKCS8 = 'pkcs8',
+  SEC1 = 'sec1',
+}
+
 export interface ContextIdentifier {
   type: ContextIdentifierType;
   value: string;
@@ -72,12 +83,12 @@ export function readPrivateKey(filePath: string, passphrase?: string) {
   if (asText.includes('BEGIN')) {
     return crypto.createPrivateKey({
       key: asText,
-      format: 'pem',
+      format: KeyFormat.PEM,
       passphrase,
     });
   }
 
-  const types: Array<'pkcs8' | 'pkcs1' | 'sec1'> = ['pkcs8', 'pkcs1', 'sec1'];
+  const types: Array<KeyType> = [KeyType.PKCS8, KeyType.PKCS1, KeyType.SEC1];
 
   let lastError: unknown = null;
 
@@ -85,7 +96,7 @@ export function readPrivateKey(filePath: string, passphrase?: string) {
     try {
       return createPrivateKey({
         key,
-        format: 'der',
+        format: KeyFormat.DER,
         type,
         passphrase,
       });
